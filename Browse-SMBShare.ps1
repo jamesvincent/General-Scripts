@@ -5,19 +5,35 @@
 .DESCRIPTION
     Windows-only, interactive WinForms application. No administrator rights required.
     Creates a temporary mapped drive (not restored on sign-in) and removes that
-    mapping when disconnected or closed normally. Does not save credentials.
+    mapping when disconnected or closed normally. Optionally remembers credentials
+    per share using Windows DPAPI (current Windows user and local computer).
     Windows may refuse alternate credentials if a connection to the same server
     already exists under a different identity (system error 1219).
 .EXAMPLE
     powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\Browse-SMBShare.ps1
+.EXAMPLE
+    powershell.exe -NoProfile -STA -File .\Browse-SMBShare.ps1 -SMBPath '\\server\share' -Username 'DOMAIN\user' -RememberCredentials
 #>
 [CmdletBinding()]
-param()
+param(
+    [Alias('Path')][string]$SMBPath,
+    [string]$Username,
+    [switch]$RememberCredentials
+)
 
 if ($env:OS -ne 'Windows_NT') { throw 'This script requires Windows.' }
 if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     $exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    Start-Process -FilePath $exe -ArgumentList ('-NoProfile -STA -File "{0}"' -f $PSCommandPath) -WindowStyle Hidden
+    # Preserve the parameters when relaunching in STA mode. No password is accepted
+    # on the command line. Double trailing backslashes before a closing quote.
+    function Quote-Argument([string]$value) {
+        return '"' + [regex]::Replace([regex]::Replace($value,'(\\*)"','$1$1\"'),'(\\+)$','$1$1') + '"'
+    }
+    $arguments = '-NoProfile -STA -File ' + (Quote-Argument $PSCommandPath)
+    if ($SMBPath) { $arguments += ' -SMBPath ' + (Quote-Argument $SMBPath) }
+    if ($Username) { $arguments += ' -Username ' + (Quote-Argument $Username) }
+    if ($RememberCredentials) { $arguments += ' -RememberCredentials' }
+    Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden
     return
 }
 
@@ -54,6 +70,13 @@ $script:drive = $null
 $script:share = $null
 $script:current = $null
 $script:busy = $false
+$script:credentialRoot = $null
+$script:credentialPath = $null
+$script:storedCredential = $null
+$script:credentialExists = $false
+$script:updatingCredentials = $false
+$script:rememberDefault = [bool]$RememberCredentials
+$script:credentialDirectory = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'),'SMBShareBrowser','Credentials')
 
 $form = New-Object Windows.Forms.Form
 $form.Text = 'SMB Share Browser'
@@ -94,6 +117,8 @@ function Set-Controls {
     $disconnect.Enabled = $connected -and -not $script:busy
     $shareBox.Enabled = $connect.Enabled; $userBox.Enabled = $connect.Enabled
     $passBox.Enabled = $connect.Enabled; $showPassword.Enabled = $connect.Enabled
+    $rememberBox.Enabled = $connect.Enabled
+    $forget.Enabled = $connect.Enabled -and $script:credentialExists
     $up.Enabled = $connected -and $script:current -and ($script:current.TrimEnd('\') -ne $script:drive) -and -not $script:busy
     $refresh.Enabled = $connected -and [bool]$script:current -and -not $script:busy
     $list.Enabled = $connected -and -not $script:busy
@@ -112,9 +137,10 @@ function Get-NetworkError([int]$code) {
 
 [void](New-Label 'SMB path' 18 22)
 $shareBox = New-TextBox 128 19 836
-$shareBox.Text = '\\server\share'
+$shareBox.Text = if ($SMBPath) { $SMBPath } else { '\\server\share' }
 [void](New-Label 'Username' 18 60)
 $userBox = New-TextBox 128 57 380 'Top, Left'
+$userBox.Text = $Username
 [void](New-Label 'Password' 18 98)
 $passBox = New-TextBox 128 95 380 'Top, Left'
 $passBox.UseSystemPasswordChar = $true
@@ -124,7 +150,76 @@ $showPassword.Location = [Drawing.Point]::new(522,97); $form.Controls.Add($showP
 $showPassword.Add_CheckedChanged({ $passBox.UseSystemPasswordChar = -not $showPassword.Checked })
 $connect = New-Button 'Connect' 734 54 110 'Top, Right'
 $disconnect = New-Button 'Disconnect' 854 54 110 'Top, Right'
-[void](New-Label 'DOMAIN\user or user@domain' 128 126 400)
+$rememberBox = New-Object Windows.Forms.CheckBox
+$rememberBox.Text = 'Remember credentials'; $rememberBox.AutoSize = $true
+$rememberBox.Location = [Drawing.Point]::new(128,128)
+$rememberBox.Checked = $script:rememberDefault
+$form.Controls.Add($rememberBox)
+$credentialHint = New-Label 'DOMAIN\user or user@domain' 322 129 510
+$credentialHint.Anchor = 'Top, Left, Right'; $credentialHint.AutoEllipsis = $true
+$forget = New-Button 'Forget saved' 854 119 110 'Top, Right'
+
+function Get-ShareRoot([string]$path) {
+    if ($path.Trim().TrimEnd('\') -match '^\\\\([^\\/]+)\\([^\\/]+)(?:\\.*)?$') {
+        return ('\\' + $Matches[1] + '\' + $Matches[2])
+    }
+    return $null
+}
+function Get-CredentialPath([string]$root) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($root.ToUpperInvariant()))
+        $key = [BitConverter]::ToString($digest).Replace('-','').ToLowerInvariant()
+        return [IO.Path]::Combine($script:credentialDirectory,($key + '.xml'))
+    } finally { $sha.Dispose() }
+}
+function Update-CredentialHint {
+    if ($script:storedCredential -and $script:storedCredential.UserName -ieq $userBox.Text.Trim()) {
+        $credentialHint.Text = if ($rememberBox.Checked) { 'Saved password available. Leave password blank to reuse.' } else { 'Saved password available. Tick Remember credentials to reuse.' }
+    } elseif ($script:storedCredential) {
+        $credentialHint.Text = 'A credential is saved for another username on this share.'
+    } elseif ($script:credentialExists) {
+        $credentialHint.Text = 'Saved credential could not be read. Enter a new password or forget it.'
+    } else { $credentialHint.Text = 'DOMAIN\user or user@domain' }
+    Set-Controls
+}
+function Update-CredentialState {
+    $root = Get-ShareRoot $shareBox.Text
+    if ($root -ieq $script:credentialRoot) { Update-CredentialHint; return }
+    $script:updatingCredentials = $true
+    try {
+        $script:credentialRoot = $root; $script:credentialPath = $null
+        $script:storedCredential = $null; $script:credentialExists = $false
+        if ($root) {
+            $script:credentialPath = Get-CredentialPath $root
+            $script:credentialExists = [IO.File]::Exists($script:credentialPath)
+            if ($script:credentialExists) {
+                try {
+                    $saved = Import-Clixml -LiteralPath $script:credentialPath -ErrorAction Stop
+                    if ($saved -is [Management.Automation.PSCredential]) { $script:storedCredential = $saved }
+                } catch { $script:storedCredential = $null }
+            }
+        }
+        if ($script:storedCredential -and -not $userBox.Text.Trim()) { $userBox.Text = $script:storedCredential.UserName }
+        $rememberBox.Checked = $script:rememberDefault -or ($script:storedCredential -and $script:storedCredential.UserName -ieq $userBox.Text.Trim())
+    } finally { $script:updatingCredentials = $false }
+    Update-CredentialHint
+}
+function Save-ShareCredential([string]$root,[string]$user,[string]$password) {
+    [void][IO.Directory]::CreateDirectory($script:credentialDirectory)
+    $secure = if ($password.Length -gt 0) { ConvertTo-SecureString -String $password -AsPlainText -Force } else { [Security.SecureString]::new() }
+    $credential = [Management.Automation.PSCredential]::new($user,$secure)
+    $target = Get-CredentialPath $root
+    $temporary = $target + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        # Export-Clixml encrypts the SecureString using Windows DPAPI. Store only
+        # after a successful connection; replace atomically to preserve old data on error.
+        $credential | Export-Clixml -LiteralPath $temporary -ErrorAction Stop
+        if ([IO.File]::Exists($target)) { [IO.File]::Replace($temporary,$target,[NullString]::Value) }
+        else { [IO.File]::Move($temporary,$target) }
+        $script:storedCredential = $credential; $script:credentialPath = $target; $script:credentialExists = $true
+    } finally { if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) } }
+}
 
 $up = New-Button 'Up' 18 164 70
 $refresh = New-Button 'Refresh' 96 164 88
@@ -212,6 +307,7 @@ function Remove-Mapping {
 }
 
 $connect.Add_Click({
+    Update-CredentialState
     $unc = $shareBox.Text.Trim().TrimEnd('\')
     if ($unc -notmatch '^\\\\([^\\/]+)\\([^\\/]+)(?:\\(.*))?$') {
         Show-Error 'Enter a UNC path such as \\server\share or \\server\share\folder.'; return
@@ -223,6 +319,9 @@ $connect.Add_Click({
     Set-Busy $true; Set-Status ('Connecting to ' + $root + ' ...')
     $password = $passBox.Text
     try {
+        if (-not $password -and $rememberBox.Checked -and $script:storedCredential -and $script:storedCredential.UserName -ieq $username) {
+            $password = $script:storedCredential.GetNetworkCredential().Password
+        }
         $occupied = @([IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name.TrimEnd('\') })
         $lastCode = 85
         foreach ($letter in 90..68) {
@@ -248,6 +347,10 @@ $connect.Add_Click({
                 Show-Error ('Connected, but the requested subfolder could not be opened. Showing the share root instead.' + "`r`n`r`n" + $initialError)
             }
         } else { Show-Folder $start }
+        if ($rememberBox.Checked) {
+            try { Save-ShareCredential $root $username $password; Update-CredentialHint }
+            catch { Show-Error ('Connected successfully, but could not save the credential: ' + $_.Exception.Message) }
+        }
     } catch {
         $message = $_.Exception.Message
         if ($script:drive) { [void](Remove-Mapping) }
@@ -256,6 +359,30 @@ $connect.Add_Click({
         $passBox.Clear(); $password = $null; $showPassword.Checked = $false
         Set-Busy $false
     }
+})
+$shareBox.Add_TextChanged({
+    if ((Get-ShareRoot $shareBox.Text) -ine $script:credentialRoot) {
+        $passBox.Clear()
+        $forget.Enabled = $false
+        $credentialHint.Text = 'Leave the path field to check for saved credentials.'
+    }
+})
+$shareBox.Add_Leave({ Update-CredentialState })
+$userBox.Add_TextChanged({
+    if (-not $script:updatingCredentials) { $passBox.Clear(); Update-CredentialHint }
+})
+$rememberBox.Add_CheckedChanged({ if (-not $script:updatingCredentials) { Update-CredentialHint } })
+$forget.Add_Click({
+    Update-CredentialState
+    if (-not $script:credentialExists) { return }
+    $answer = [Windows.Forms.MessageBox]::Show($form,('Forget the credential saved for ' + $script:credentialRoot + '?'),'Forget saved credential','YesNo','Question')
+    if ($answer -ne 'Yes') { return }
+    try {
+        [IO.File]::Delete($script:credentialPath)
+        $script:storedCredential = $null; $script:credentialExists = $false
+        $rememberBox.Checked = $false; $passBox.Clear(); Update-CredentialHint
+        Set-Status 'Saved credential removed.'
+    } catch { Show-Error ('Could not remove the saved credential: ' + $_.Exception.Message) }
 })
 $disconnect.Add_Click({ if (-not $script:busy) { [void](Remove-Mapping) } })
 $up.Add_Click({
@@ -350,6 +477,7 @@ $form.Add_FormClosing({
     }
 })
 $form.AcceptButton = $connect
+Update-CredentialState
 Set-Status 'Enter the share path and credentials, then select Connect.'
 Set-Controls
 try { [void]$form.ShowDialog() } finally { $passBox.Clear(); $form.Dispose() }
